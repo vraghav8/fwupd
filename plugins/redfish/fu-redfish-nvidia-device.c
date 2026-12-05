@@ -612,22 +612,6 @@ fu_redfish_nvidia_device_poll_task(FuRedfishNvidiaDevice *self,
 }
 
 static gboolean
-fu_redfish_nvidia_device_request_shutdown(FuRedfishNvidiaDevice *self,
-					  FuProgress *progress,
-					  GError **error)
-{
-	g_autoptr(FwupdRequest) request = fwupd_request_new();
-	fwupd_request_set_kind(request, FWUPD_REQUEST_KIND_POST);
-	fwupd_request_set_id(request, FWUPD_REQUEST_ID_REPLUG_POWER);
-	fwupd_request_set_message(
-	    request,
-	    "The BMC requires the AC power to be completely removed from the system: "
-	    "When the computer has shut down, unplug the device AC power cable, wait 5 seconds and "
-	    "then plug it back in -- then press the power button.");
-	return fu_device_emit_request(FU_DEVICE(self), request, progress, error);
-}
-
-static gboolean
 fu_redfish_nvidia_device_write_firmware(FuDevice *device,
 					FuFirmware *firmware,
 					FuProgress *progress,
@@ -745,8 +729,134 @@ fu_redfish_nvidia_device_write_firmware(FuDevice *device,
 	fu_device_add_problem(device, FWUPD_DEVICE_PROBLEM_UPDATE_PENDING);
 	fu_progress_step_done(progress);
 
-	/* pulling the power cable activates the firmware */
-	return fu_redfish_nvidia_device_request_shutdown(self, progress, error);
+	/* success: the front-end power cycles the system using ->reboot() */
+	return TRUE;
+}
+
+/* the URI of the reset action of the only system the BMC manages */
+static gchar *
+fu_redfish_nvidia_device_get_reset_target(FuRedfishNvidiaDevice *self, GError **error)
+{
+	const gchar *system_uri;
+	const gchar *target;
+	g_autoptr(FwupdJsonArray) json_members = NULL;
+	g_autoptr(FwupdJsonArray) json_reset_types = NULL;
+	g_autoptr(FwupdJsonObject) json_actions = NULL;
+	g_autoptr(FwupdJsonObject) json_member = NULL;
+	g_autoptr(FwupdJsonObject) json_reset = NULL;
+	g_autoptr(FwupdJsonObject) json_system = NULL;
+	g_autoptr(FwupdJsonObject) json_systems = NULL;
+
+	json_systems = fu_redfish_nvidia_device_get_json_object(self, "/redfish/v1/Systems", error);
+	if (json_systems == NULL)
+		return NULL;
+	json_members = fwupd_json_object_get_array(json_systems, "Members", error);
+	if (json_members == NULL)
+		return NULL;
+	if (fwupd_json_array_get_size(json_members) != 1) {
+		g_set_error(error,
+			    FWUPD_ERROR,
+			    FWUPD_ERROR_NOT_SUPPORTED,
+			    "expected one system, got %u",
+			    fwupd_json_array_get_size(json_members));
+		return NULL;
+	}
+	json_member = fwupd_json_array_get_object(json_members, 0, error);
+	if (json_member == NULL)
+		return NULL;
+	system_uri = fwupd_json_object_get_string(json_member, "@odata.id", error);
+	if (system_uri == NULL)
+		return NULL;
+	json_system = fu_redfish_nvidia_device_get_json_object(self, system_uri, error);
+	if (json_system == NULL)
+		return NULL;
+	json_actions = fwupd_json_object_get_object(json_system, "Actions", NULL);
+	if (json_actions != NULL)
+		json_reset =
+		    fwupd_json_object_get_object(json_actions, "#ComputerSystem.Reset", NULL);
+	if (json_reset == NULL) {
+		g_set_error(error,
+			    FWUPD_ERROR,
+			    FWUPD_ERROR_NOT_SUPPORTED,
+			    "%s has no ComputerSystem.Reset action",
+			    system_uri);
+		return NULL;
+	}
+	target = fwupd_json_object_get_string(json_reset, "target", error);
+	if (target == NULL)
+		return NULL;
+
+	/* only an AC power cycle activates the staged firmware */
+	json_reset_types =
+	    fwupd_json_object_get_array(json_reset, "ResetType@Redfish.AllowableValues", NULL);
+	if (json_reset_types != NULL) {
+		gboolean found = FALSE;
+		for (guint i = 0; i < fwupd_json_array_get_size(json_reset_types); i++) {
+			const gchar *reset_type =
+			    fwupd_json_array_get_string(json_reset_types, i, NULL);
+			if (g_strcmp0(reset_type, "FullPowerCycle") == 0) {
+				found = TRUE;
+				break;
+			}
+		}
+		if (!found) {
+			g_set_error(error,
+				    FWUPD_ERROR,
+				    FWUPD_ERROR_NOT_SUPPORTED,
+				    "%s does not allow a FullPowerCycle reset",
+				    system_uri);
+			return NULL;
+		}
+	}
+
+	/* success */
+	return g_strdup(target);
+}
+
+static gboolean
+fu_redfish_nvidia_device_reboot(FuDevice *device, GError **error)
+{
+	FuRedfishNvidiaDevice *self = FU_REDFISH_NVIDIA_DEVICE(device);
+	FuRedfishBackend *backend;
+	glong status_code;
+	g_autofree gchar *target = NULL;
+	g_autoptr(FuRedfishRequest) request = NULL;
+	g_autoptr(FwupdJsonObject) json_obj = fwupd_json_object_new();
+
+	backend = fu_redfish_device_get_backend(FU_REDFISH_DEVICE(self), error);
+	if (backend == NULL)
+		return FALSE;
+	target = fu_redfish_nvidia_device_get_reset_target(self, error);
+	if (target == NULL)
+		return FALSE;
+
+	/* the BMC removes the power from the system as if the AC cable was pulled */
+	fwupd_json_object_add_string(json_obj, "ResetType", "FullPowerCycle");
+	request = fu_redfish_backend_request_new(backend, error);
+	if (request == NULL)
+		return FALSE;
+	if (!fu_redfish_request_perform_full(request,
+					     target,
+					     "POST",
+					     json_obj,
+					     FU_REDFISH_REQUEST_PERFORM_FLAG_LOAD_JSON,
+					     error)) {
+		g_prefix_error(error, "failed to reset using %s: ", target);
+		return FALSE;
+	}
+	status_code = fu_redfish_request_get_status_code(request);
+	if (status_code < 200 || status_code >= 300) {
+		g_set_error(error,
+			    FWUPD_ERROR,
+			    FWUPD_ERROR_WRITE,
+			    "failed to reset using %s: HTTP %li",
+			    target,
+			    status_code);
+		return FALSE;
+	}
+
+	/* success */
+	return TRUE;
 }
 
 static void
@@ -770,7 +880,6 @@ fu_redfish_nvidia_device_init(FuRedfishNvidiaDevice *self)
 	/* one upload of the bundle installs every component */
 	fu_device_add_flag(FU_DEVICE(self), FWUPD_DEVICE_FLAG_COMPOSITE_SINGLE_PAYLOAD);
 	fu_device_add_flag(FU_DEVICE(self), FWUPD_DEVICE_FLAG_NEEDS_SHUTDOWN);
-	fu_device_add_request_flag(FU_DEVICE(self), FWUPD_REQUEST_FLAG_NON_GENERIC_MESSAGE);
 
 	/* the task poll turns every error it must not retry into one of these */
 	fu_device_retry_add_recovery(FU_DEVICE(self), FWUPD_ERROR, FWUPD_ERROR_WRITE, NULL);
@@ -784,4 +893,5 @@ fu_redfish_nvidia_device_class_init(FuRedfishNvidiaDeviceClass *klass)
 	device_class->probe = fu_redfish_nvidia_device_probe;
 	device_class->write_firmware = fu_redfish_nvidia_device_write_firmware;
 	device_class->set_progress = fu_redfish_nvidia_device_set_progress;
+	device_class->reboot = fu_redfish_nvidia_device_reboot;
 }
