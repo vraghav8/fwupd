@@ -153,35 +153,22 @@ def system():
                 }
             }
         }
-    if _username() == HARDCODED_NVIDIA_USERNAME:
-        res["Actions"] = {
-            "#ComputerSystem.Reset": {
-                "target": "/redfish/v1/Systems/System.Embedded.1/Actions/ComputerSystem.Reset",
-                "ResetType@Redfish.AllowableValues": [
-                    "On",
-                    "ForceOff",
-                    "GracefulShutdown",
-                    "PowerCycle",
-                    "FullPowerCycle",
-                ],
-            }
-        }
     return Response(json.dumps(res), status=200, mimetype="application/json")
 
 
 @app.route(
-    "/redfish/v1/Systems/System.Embedded.1/Actions/ComputerSystem.Reset",
+    "/redfish/v1/Chassis/BMC_0/Actions/Oem/NvidiaChassis.AuxPowerReset",
     methods=["POST"],
 )
-def system_reset():
+def nvidia_aux_power_reset():
     data = json.loads(request.data.decode())
-    if data.get("ResetType") != "FullPowerCycle":
+    if data.get("ResetType") != "AuxPowerCycleForce":
         return _failure("reset type invalid")
 
     # an AC power cycle activates the staged firmware
     app._nvidia_resets += 1
     app._nvidia_staged = False
-    return Response(status=204)
+    return Response(status=200)
 
 
 @app.route("/redfish/v1/UpdateService")
